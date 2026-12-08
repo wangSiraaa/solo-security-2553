@@ -57,6 +57,16 @@ class Station:
     def root_hash(self) -> str:
         return self.journal[-1]["entry_hash"] if self.journal else _GENESIS
 
+    def verify_journal_chain(self) -> bool:
+        """自证事件哈希链：逐环重算 entry_hash 并核对 prev_hash 衔接。"""
+        prev = _GENESIS
+        for ev in self.journal:
+            body = {k: ev[k] for k in ("seq", "type", "on", "payload", "prev_hash")}
+            if ev["prev_hash"] != prev or digest(body) != ev["entry_hash"]:
+                return False
+            prev = ev["entry_hash"]
+        return True
+
     # ====================================================== 1. 登记合同/交接
     def register_contract(self, contract: Contract):
         self._emit("contract-registered", contract.effective_on, {
@@ -219,9 +229,16 @@ class Station:
 
     # ====================================================== 7. 普通入口续约（带生效日）
     def intake_renewal(self, renewal: CustodyOrder, as_of: date) -> PortablePermit:
-        """普通入口受理续约单：新版字典、显式生效日/到期日，走正常签出。"""
+        """普通入口受理续约单：新版字典、显式生效日/到期日，走正常签出。
+
+        事件内嵌签章原件快照：任何后续重放（含运行期才出现的本地续约）
+        都能仅凭日志还原，不再依赖固定的单据工厂名册。
+        """
         self.orders[renewal.order_id] = renewal
-        self._emit("renewal-intaken", as_of, {"order_id": renewal.order_id})
+        self._emit("renewal-intaken", as_of, {
+            "order_id": renewal.order_id,
+            "order_snapshot": renewal.to_payload(),
+        })
         self._permit_seq += 1
         permit, evidence = sign_out(
             self.station_key, renewal, self.contracts,
@@ -312,7 +329,12 @@ class Station:
             elif etype == "ratification-decided":
                 s.ratify(payload["case_id"], on, payload["decision"])
             elif etype == "renewal-intaken":
-                s.intake_renewal(order_factory(payload["order_id"]), as_of=on)
+                # 新格式：事件内嵌签章快照，重放自给自足；旧格式回退到工厂。
+                if "order_snapshot" in payload:
+                    renewal = CustodyOrder.from_payload(payload["order_snapshot"])
+                else:
+                    renewal = order_factory(payload["order_id"])
+                s.intake_renewal(renewal, as_of=on)
             elif etype == "proposal-issued" or etype == "ratification-opened":
                 continue  # 派生事件，已由上游处理重建
             else:

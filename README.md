@@ -50,27 +50,86 @@
 
 ```bash
 python3 -m custody.cli demo                 # 完整演练，事件日志落到 out/journal.json
-python3 -m custody.cli replay               # 从日志重放，比对根哈希与完整报告
+python3 -m custody.cli replay               # 从日志重放，链自证 + 基线双重比对
 python3 -m custody.cli guards               # 跨单复用/许可篡改隔离检查
-python3 -m unittest tests.test_migration -v # 20 个单元测试
+python3 -m custody.cli public-day           # 同日双馆公示出具，证明件落到 out/public/
+python3 -m unittest discover -s tests -v    # 39 个单元测试
+PYTHONPATH=. python3 known_issues/renewal.py # 续约重放丢单回归（须通过）
 ```
 
-重放是确定性的：两次独立运行根哈希相同；`replay` 同时校验根哈希与规范化完整报告。
+重放是确定性的：两次独立运行根哈希相同；`replay` 先做哈希链自证与双跑确定性比对，
+日志恰为基线故事线时再做规范化完整报告比对，含运行期本地续约/出具记录的扩展日志
+（如 `out/public/journal-public-day.json`）凭链自证通过，不再被强制套基线。
+
+## 公示出具子系统（`custody/attestation/`）：一台打印机如何交出不暴露续约细项的证明
+
+### 复盘入口先补牢：续约不再在日志里丢单
+
+`renewal-intaken` 事件内嵌续约原件的**签章快照**（`CustodyOrder.to_payload/from_payload`），
+重放仅凭日志即可还原任何运行期才出现的本地续约，不再依赖固定单据工厂名册；
+`Station.verify_journal_chain` 对事件链逐环自证。`known_issues/renewal.py` 由此转绿。
+
+### 角色与信任边界
+
+| 组件 | 持有 | 职责 |
+|---|---|---|
+| 来源台（受托站） | 站钥、内部底稿、库哈希链 | 按馆生成三段事实信封 `FactEnvelope` 并 HMAC 封印；展台拿不到站钥 |
+| 展台 `PrintKiosk` | 独立展台钥、分级打印许可、打印窗口 | 只验信封封印，按等级遮蔽后实际渲染、封印并交出 `AttestationDoc` |
+| 打印许可 `PrintPermit` | 持证人/馆/等级（public、review）/窗口/资料范围 | 跨馆请求在接触事实前即拒；别馆底稿在事实构建层就不可见 |
+
+三段事实与题面一一对应：`fulfilled`（库日志有 dispose）、`in-custody`（有
+receive/transfer-in 未处置）、`not-yet-verifiable`（被拒/冻结/未受理/续约未生效）。
+每条事实带原凭件签章引用与库日志 `entry_hash`；公开口径只有 `PUBLIC-*` 状态码与
+由签章派生的资料代号 `MAT-*`，合同编号、单据号、受保管主体、库号、签章明文均不出现
+（`tests/test_attestation.py` 对全部公开件做敏感词扫描）。
+
+### 撤回重印、更正共存、生效闸门
+
+- **撤回后重印**：重印件沿用原等级遮蔽与原日志根，状态如实标 `withdrawn`；
+  重印不得顺带提权（review 许可重印 public 原件直接拒绝）。
+- **更正与旧凭证共存（本实现选定的路线）**：甲先出**最小证明**（仅已履行/在管，
+  剔除尚不能核实项），中午补证到齐后出**全页更正件**，经 `supersedes` 指针链接；
+  旧件只追加登记为 `superseded`，内容与封印原样留存，永远可按其锚定的日志根核查。
+- **晚到续约生效闸门**：续约生效日前事实项即标 `PUBLIC-RENEWAL-PENDING` 且
+  `machine_readable=false`，对外机读范围不含该资料；生效后新信封才纳入。清早交出
+  的证锚定出具时日志根，来源台事件流不变时锚根不变，旧证按原受理条件永久可验。
+
+### 一台打印机：唯一优先窗口的两条路线
+
+窗口按 `(日期, 窗口)` 占槽，容量 1：`W-PRIORITY` 两馆共享（仅一次）、`W-REG-A/B`
+各馆常规、`W-BACKUP-B` 乙的备用。
+
+- **落实路线（最小证明先行）**：甲 12-20 在本馆常规窗口预出最小证明 → 乙 12-21
+  清早用唯一优先窗口办全页 → 甲中午在常规窗口出更正全页；无人现场等证。
+- **反证路线（现场等证）**：甲同日再抢 `W-PRIORITY` 被窗口容量拒绝，只会逼乙启用
+  备用窗口 `W-BACKUP-B`（场景中同场演示并断言）。
+
+### 两处必须改变实际印件可核范围的差分（均有测试）
+
+1. 只晚来一处已受理续约：生效前/后两份乙馆印件的 `machine_readable_scope` 不同；
+2. 只改变读权等级：同一信封 public 件无 `order_id/order_seal/custodian`，review 件
+   含本馆授权的原凭签章引用与主体，两件封印都真实可验。
 
 ## 代码地图
 
 ```
 custody/
   hashing.py             规范 JSON、SHA256、站级 HMAC 封印
-  model.py               合同/单据/交接/义务/许可/证据/库日志/追认案/客户单据
+  model.py               合同/单据/交接/义务/许可/证据/库日志/追认案/客户单据（含单据快照序列化）
   interpreters.py        v1 旧字典（空白=合同期限）与 v2 新字典（只用日期，空白不推断）
   permits.py             双解释器并行求值、证据封存、便携许可签出（路线 B 核心）
   migration/
     stores.py            三个只读接收库：哈希链、许可校验、存期上限、转交派生
-    station.py           受托站：事件溯源、追认、续约入口、审计、日志持久化与重放
+    station.py           受托站：事件溯源、追认、续约入口（事件内嵌签章快照）、审计、重放链自证
     scenarios.py         七张单的完整故事线 + 隔离检查
-  cli.py                 命令行入口
-tests/test_migration.py  对应题目每条硬性要求的测试
+  attestation/
+    facts.py             来源台按馆生成三段事实信封（站级封印、生效闸门、资料代号遮蔽）
+    kiosk.py             展台：独立密钥、分级许可、打印窗口调度、遮蔽渲染、撤回/重印/更正
+    scenario.py          同日双馆公示故事线（最小证明→更正全页、晚到续约、跨馆隔离）
+  cli.py                 命令行入口（demo / replay / guards / public-day）
+tests/
+  test_migration.py      迁移台 20 个单元测试
+  test_attestation.py    公示出具 19 个单元测试（对应题面每条硬性要求）
 ```
 
 ## 故事线覆盖（`run_demo`）

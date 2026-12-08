@@ -53,6 +53,27 @@ class CustodyOrder:
             "text": self.text,
         }
 
+    def to_payload(self) -> dict:
+        """完整快照（含签章）：事件日志自带原件，重放不再依赖外部工厂名册。"""
+        payload = self.sealing_payload()
+        payload["seal"] = self.seal
+        return payload
+
+    @classmethod
+    def from_payload(cls, payload: dict) -> "CustodyOrder":
+        return cls(
+            payload["order_id"],
+            payload["interpreter_version"],
+            payload["contract_id"],
+            payload["contract_version"],
+            date.fromisoformat(payload["issued_on"]),
+            payload["term_days"],
+            date.fromisoformat(payload["until_date"]) if payload["until_date"] else None,
+            payload["start_trigger"],
+            payload["text"],
+            payload["seal"],
+        )
+
 
 @dataclass(frozen=True)
 class Obligation:
